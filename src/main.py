@@ -1,6 +1,8 @@
+import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
@@ -63,9 +65,57 @@ def discover_books(start_url: str, max_pages: int) -> tuple[int, int, list[dict]
     return pages_visited, discovered_count, unique_books
 
 
+def book_cache_filename(product_url: str) -> str:
+    parts = [p for p in urlparse(product_url).path.split("/") if p]
+    slug = parts[-2] if len(parts) >= 2 else parts[-1]
+    return f"detail-{slug}.html"
+
+
+def extract_book_record(html: str, product_url: str, source_page: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+    product_area = soup.select_one("article.product_page")
+    if product_area is None:
+        raise ValueError(f"Product area not found on {product_url}")
+
+    title_el = product_area.select_one("div.product_main h1")
+    price_el = product_area.select_one("div.product_main p.price_color")
+    avail_el = product_area.select_one("div.product_main p.instock.availability")
+    rating_el = product_area.select_one("div.product_main p.star-rating")
+
+    rating_text = None
+    if rating_el:
+        classes = [c for c in rating_el.get("class", []) if c != "star-rating"]
+        rating_text = classes[0] if classes else None
+
+    desc_header = product_area.select_one("#product_description")
+    desc_p = desc_header.find_next_sibling("p") if desc_header else None
+    description = desc_p.get_text(strip=True) if desc_p else None
+
+    return {
+        "title": title_el.get_text(strip=True) if title_el else None,
+        "product_url": product_url,
+        "price_text": price_el.get_text(strip=True) if price_el else None,
+        "availability_text": " ".join(avail_el.get_text().split()) if avail_el else None,
+        "rating_text": rating_text,
+        "description": description,
+        "source_page": source_page,
+        "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 def main():
     pages, discovered, unique_books = discover_books(START_URL, MAX_CATALOGUE_PAGES)
-    print(f"\ncatalogue_pages={pages}, discovered={discovered}, unique_urls={len(unique_books)}")
+    raw_records = []
+
+    for book in unique_books:
+        url = book["product_url"]
+        html, _ = fetch_page(url, book_cache_filename(url))
+        record = extract_book_record(html, url, book["source_page"])
+        raw_records.append(record)
+
+    print("\nSample raw record:")
+    print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
+    print(f"\ncatalogue_pages={pages}, discovered={discovered}, detail_pages={len(raw_records)}")
 
 
 if __name__ == "__main__":
