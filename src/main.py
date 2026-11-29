@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 import time
@@ -15,6 +16,7 @@ CACHE_DIR = Path("cache")
 OUTPUT_DIR = Path("output")
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 MAX_CATALOGUE_PAGES = 3
+FAKE_BROKEN_URL = "https://books.toscrape.com/catalogue/non-existent-book-999999/index.html"
 
 
 class BookRecord(BaseModel):
@@ -36,41 +38,66 @@ class BookRecord(BaseModel):
         return v
 
 
-def fetch_page(url: str, cache_name: str) -> tuple[str, bool]:
+def fetch_page(url: str, cache_name: str, stats: dict) -> str:
+    """Fetches HTML with polite delay, caching, and 1 retry ONLY on timeout or 5xx."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_path = CACHE_DIR / cache_name
 
     if cache_path.exists():
-        html = cache_path.read_text(encoding="utf-8")
-        return html, True
+        stats["cache_hits"] += 1
+        return cache_path.read_text(encoding="utf-8")
 
     headers = {"User-Agent": USER_AGENT}
-    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
-    if response.status_code != 200:
-        raise RuntimeError(f"Failed fetch ({response.status_code}) for {url}")
+    last_error: Exception | None = None
 
-    response.encoding = "utf-8"
-    html = response.text
-    cache_path.write_text(html, encoding="utf-8")
-    time.sleep(REQUEST_DELAY_SECONDS)
-    return html, False
+    for attempt in range(2):
+        try:
+            response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            if response.status_code == 200:
+                response.encoding = "utf-8"
+                html = response.text
+                cache_path.write_text(html, encoding="utf-8")
+                stats["pages_fetched"] += 1
+                time.sleep(REQUEST_DELAY_SECONDS)
+                return html
+
+            if response.status_code in (403, 404):
+                raise RuntimeError(f"HTTP {response.status_code} (no retry) for {url}")
+
+            if 500 <= response.status_code < 600:
+                last_error = RuntimeError(f"HTTP {response.status_code} server error for {url}")
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                raise last_error
+
+            raise RuntimeError(f"Unexpected HTTP {response.status_code} for {url}")
+
+        except requests.Timeout as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise RuntimeError(f"Timeout after retry for {url}") from exc
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Network error for {url}: {exc}") from exc
+
+    raise RuntimeError(f"Failed to fetch {url}: {last_error}")
 
 
-def discover_books(start_url: str, max_pages: int) -> tuple[int, int, list[dict]]:
+def discover_books(start_url: str, max_pages: int, stats: dict) -> list[dict]:
     current_url = start_url
     pages_visited = 0
-    discovered_count = 0
     seen_urls: set[str] = set()
     unique_books: list[dict] = []
 
     while current_url and pages_visited < max_pages:
         pages_visited += 1
-        html, _ = fetch_page(current_url, f"catalogue-page-{pages_visited}.html")
+        html = fetch_page(current_url, f"catalogue-page-{pages_visited}.html", stats)
         soup = BeautifulSoup(html, "html.parser")
 
         for link in soup.select("article.product_pod h3 a[href]"):
             absolute_url = urljoin(current_url, link["href"])
-            discovered_count += 1
             if absolute_url not in seen_urls:
                 seen_urls.add(absolute_url)
                 unique_books.append({
@@ -81,7 +108,7 @@ def discover_books(start_url: str, max_pages: int) -> tuple[int, int, list[dict]
         next_link = soup.select_one("li.next a[href]")
         current_url = urljoin(current_url, next_link["href"]) if next_link else None
 
-    return pages_visited, discovered_count, unique_books
+    return unique_books
 
 
 def book_cache_filename(product_url: str) -> str:
@@ -152,23 +179,68 @@ def normalize_and_validate(raw_records: list[dict]) -> tuple[list[dict], list[di
 
 
 def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    _, _, unique_books = discover_books(START_URL, MAX_CATALOGUE_PAGES)
-    raw_records = []
+    parser = argparse.ArgumentParser(description="Polite scraper for Books to Scrape")
+    parser.add_argument(
+        "--test-broken-url",
+        action="store_true",
+        help="Inject one synthetic broken URL to verify graceful failure handling",
+    )
+    args = parser.parse_args()
 
+    started_at = datetime.now(timezone.utc)
+    start_perf = time.perf_counter()
+    stats = {
+        "pages_fetched": 0,
+        "cache_hits": 0,
+        "failed_pages": 0,
+    }
+    failed_details: list[dict] = []
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    unique_books = discover_books(START_URL, MAX_CATALOGUE_PAGES, stats)
+
+    if args.test_broken_url:
+        unique_books.append({
+            "product_url": FAKE_BROKEN_URL,
+            "source_page": START_URL,
+        })
+
+    raw_records = []
     for book in unique_books:
         url = book["product_url"]
-        html, _ = fetch_page(url, book_cache_filename(url))
-        raw_records.append(extract_book_record(html, url, book["source_page"]))
+        try:
+            html = fetch_page(url, book_cache_filename(url), stats)
+            raw_records.append(extract_book_record(html, url, book["source_page"]))
+        except Exception as exc:
+            stats["failed_pages"] += 1
+            failed_details.append({"url": url, "error": str(exc)})
+            print(f"WARN | Skipping failed page: {exc}")
 
     valid_books, errors = normalize_and_validate(raw_records)
+    duration_seconds = round(time.perf_counter() - start_perf, 3)
 
-    books_path = OUTPUT_DIR / "books.json"
-    errors_path = OUTPUT_DIR / "errors.json"
-    books_path.write_text(json.dumps(valid_books, indent=2, ensure_ascii=False), encoding="utf-8")
-    errors_path.write_text(json.dumps(errors, indent=2, ensure_ascii=False), encoding="utf-8")
+    report = {
+        "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_seconds": duration_seconds,
+        "pages_fetched": stats["pages_fetched"],
+        "cache_hits": stats["cache_hits"],
+        "valid_records": len(valid_books),
+        "invalid_records": len(errors),
+        "failed_pages": stats["failed_pages"],
+        "failures": failed_details,
+    }
 
-    print(f"valid_books={len(valid_books)}, errors={len(errors)}, saved_to={books_path}")
+    (OUTPUT_DIR / "books.json").write_text(
+        json.dumps(valid_books, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    (OUTPUT_DIR / "errors.json").write_text(
+        json.dumps(errors, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    (OUTPUT_DIR / "run-report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
